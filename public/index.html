@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Truth or Bluff</title>
+<style>
+  :root { --bg:#1b1140; --card:#fff8ec; --ink:#221a3d; --pink:#ff4f8b; --yellow:#ffd23f; --mint:#2ed3a2; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:#fff; font:16px/1.45 system-ui,sans-serif; }
+  main { max-width:480px; margin:0 auto; padding:16px; }
+  h1 { text-align:center; margin:8px 0; font-size:2rem; }
+  h1 span { color:var(--yellow); }
+  .card { background:var(--card); color:var(--ink); border-radius:20px; padding:18px; margin:12px 0; box-shadow:0 6px 0 #0004; }
+  .hidden { display:none !important; }
+  button { font:inherit; font-weight:700; border:0; border-radius:14px; padding:12px 16px; cursor:pointer; background:var(--pink); color:#fff; }
+  button.alt { background:#e8e1f5; color:var(--ink); }
+  .wide { width:100%; margin-top:10px; }
+  input[type=text] { font:inherit; width:100%; padding:11px; border:2px solid #d9cfee; border-radius:12px; min-width:0; }
+  .row { display:flex; gap:8px; align-items:center; margin-top:8px; }
+  .row label { white-space:nowrap; font-size:.85rem; font-weight:700; }
+  .option { display:block; width:100%; text-align:left; margin-top:10px; background:var(--yellow); color:var(--ink); overflow-wrap:anywhere; }
+  .option.picked { outline:4px solid var(--pink); }
+  #score { display:flex; justify-content:space-between; font-weight:700; }
+  #banner { text-align:center; font-weight:800; font-size:1.2rem; animation:pop .35s; }
+  @keyframes pop { from { transform:scale(.8); } }
+  #log { height:180px; overflow-y:auto; }
+  .msg { background:#e8e1f5; border-radius:12px; padding:6px 10px; margin:4px 0; width:fit-content; max-width:85%; overflow-wrap:anywhere; }
+  .msg.mine { margin-left:auto; background:var(--mint); }
+  #notice { position:fixed; bottom:12px; left:12px; right:12px; max-width:456px; margin:auto; background:var(--yellow); color:var(--ink); padding:10px; border-radius:12px; text-align:center; font-weight:700; }
+  #clock { text-align:center; font-weight:800; font-size:1.6rem; }
+  #clock.low { color:#d91f5c; }
+  progress { width:100%; height:10px; accent-color:var(--pink); }
+  .small { font-size:.85rem; opacity:.75; text-align:center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Truth or <span>Bluff</span></h1>
+
+  <section id="home" class="card">
+    <p><b>Meet a stranger. Fool a stranger.</b></p>
+    <p>Write 1 truth and 2 lies about yourself. Your stranger guesses the truth. Guess right, you score. Guess wrong, they score, and the truth stays secret.</p>
+    <p class="small" style="color:var(--ink)">18+ only. By tapping Play now you confirm you are 18 or older and agree to the <a href="/terms.html">Terms</a> and <a href="/privacy.html">Privacy Policy</a>. Don't share anything that identifies you.</p>
+    <p><b class="rank"></b><br><span class="progress"></span></p>
+    <button class="wide" id="play">Play now</button>
+    <p class="small" style="color:var(--ink)"><span id="online">0</span> online</p>
+  </section>
+
+  <section id="wait" class="card hidden"><p id="waitText">Looking for a stranger…</p><button class="alt wide" id="cancel">Back</button></section>
+
+  <section id="game" class="hidden">
+    <div id="score" class="card"><span>You: <b id="you">0</b><br><small class="rank"></small><br><small id="streak"></small></span><span style="text-align:right">Stranger: <b id="them">0</b><br><small id="theirRank"></small></span></div>
+    <div id="banner" class="card hidden" aria-live="polite"></div>
+
+    <div id="clock" class="card hidden"><span id="secs" role="timer"></span><progress id="bar" aria-label="Time left"></progress></div>
+
+    <form id="write" class="card hidden">
+      <b>Your turn: 1 truth, 2 lies 🤫</b>
+      <p>Tick the one that's true. Your stranger won't see the tick.</p>
+      <div id="inputs"></div>
+      <button type="button" class="alt wide" id="idea">🎲 Give me an idea</button>
+      <button class="wide">Send to stranger</button>
+    </form>
+
+    <div id="guess" class="card hidden"><b id="guessTitle"></b><div id="choices"></div></div>
+    <div id="status" class="card hidden"></div>
+
+    <div id="chat" class="card hidden">
+      <b>Chat</b>
+      <div id="log"></div>
+      <form class="row" id="chatForm"><input type="text" id="text" maxlength="300" placeholder="Say something…" autocomplete="off"><button>Send</button></form>
+    </div>
+
+    <div class="row"><button class="alt" id="next">New stranger</button><button class="alt" id="report">Report</button><button class="alt" id="quit">Leave</button></div>
+  </section>
+  <div id="notice" class="hidden" role="status"></div>
+</main>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const load = () => { try { return localStorage.getItem('tob') || ''; } catch { return ''; } };
+let token = load(), tick;
+const socket = io({ auth: cb => cb({ token }) });
+const $ = id => document.getElementById(id);
+const show = (id, on = true) => $(id).classList.toggle('hidden', !on);
+const screen = name => ['home', 'wait', 'game'].forEach(n => show(n, n === name));
+const ideas = ['The weirdest food I enjoy…', 'A talent nobody expects from me…', 'My most embarrassing school moment…', 'Something I have never done…', 'A silly fear I have…', 'The strangest job or chore I have done…'];
+let timer;
+
+for (let i = 0; i < 3; i++) {
+  $('inputs').insertAdjacentHTML('beforeend',
+    `<div class="row"><input type="text" maxlength="120" required placeholder="Statement ${i + 1}" aria-label="Statement ${i + 1}"><label><input type="radio" name="truth" value="${i}" required> True</label></div>`);
+}
+const fields = [...document.querySelectorAll('#inputs input[type=text]')];
+
+function notice(text) {
+  $('notice').textContent = text;
+  show('notice');
+  clearTimeout(timer);
+  timer = setTimeout(() => show('notice', false), 3500);
+}
+function status(text) { $('status').textContent = text; show('status'); }
+function options(list, onPick, marked) {
+  $('choices').replaceChildren(...list.map((text, i) => {
+    const b = document.createElement('button');
+    b.className = 'option' + (marked === i ? ' picked' : '');
+    b.textContent = text;              // textContent: never render user HTML
+    b.disabled = !onPick;
+    if (onPick) b.onclick = () => onPick(i);
+    return b;
+  }));
+  show('guess');
+}
+function stopClock() { clearInterval(tick); show('clock', false); }
+function startClock(ms) {
+  stopClock();
+  const end = Date.now() + ms;
+  const draw = () => {
+    const left = Math.max(0, end - Date.now()), s = Math.ceil(left / 1000);
+    $('secs').textContent = `⏱️ ${s}s`;
+    $('bar').max = ms; $('bar').value = left;
+    $('clock').classList.toggle('low', s <= 10);
+  };
+  draw(); show('clock');
+  tick = setInterval(draw, 200);
+}
+function find() { $('waitText').textContent = 'Looking for a stranger…'; screen('wait'); socket.emit('find'); }
+function home() { stopClock(); socket.emit('stop'); screen('home'); }
+
+$('play').onclick = $('next').onclick = find;
+$('cancel').onclick = $('quit').onclick = home;
+$('report').onclick = () => confirm('Report this stranger and leave?') && socket.emit('report');
+$('idea').onclick = () => notice('Try: ' + ideas[Math.floor(Math.random() * ideas.length)]);
+$('write').onsubmit = e => {
+  e.preventDefault();
+  const truth = Number(new FormData($('write')).get('truth'));
+  socket.emit('options', { options: fields.map(f => f.value), truth });
+};
+$('chatForm').onsubmit = e => {
+  e.preventDefault();
+  if ($('text').value.trim()) socket.emit('chat', { text: $('text').value });
+  $('text').value = '';
+};
+
+socket.on('online', n => $('online').textContent = n);
+socket.on('notice', notice);
+socket.on('timer', startClock);
+socket.on('stats', s => {
+  token = s.token;
+  try { localStorage.setItem('tob', token); } catch {}
+  document.querySelectorAll('.rank').forEach(e => e.textContent = s.rank);
+  document.querySelector('.progress').textContent = `${s.wins} wins · best streak ${s.best}` + (s.next ? ` · ${s.next.need} more to ${s.next.name}` : '');
+  $('streak').textContent = s.streak > 1 ? `🔥 ${s.streak} streak` : '';
+});
+socket.on('matched', ({ theirRank }) => {
+  stopClock();
+  $('theirRank').textContent = theirRank;
+  screen('game');
+  $('you').textContent = $('them').textContent = 0;
+  $('log').replaceChildren();
+  ['banner', 'chat', 'guess', 'status', 'write'].forEach(id => show(id, false));
+});
+socket.on('turn', ({ writer }) => {
+  $('write').reset();
+  show('write', writer);
+  if (!writer) status('Your stranger is cooking up 1 truth and 2 lies… 🍳');
+  else show('status', false);
+  // keep the last result visible until new options arrive
+  if (writer) show('guess', false);
+});
+socket.on('sent', list => {
+  show('write', false); show('banner', false);
+  $('guessTitle').textContent = 'You sent these:';
+  options(list);
+  status('Waiting for their guess… 👀');
+});
+socket.on('guess', list => {
+  show('status', false); show('banner', false);
+  $('guessTitle').textContent = 'Which one is the truth?';
+  options(list, choice => {
+    $('choices').querySelectorAll('button').forEach(b => b.disabled = true);
+    socket.emit('pick', { choice });
+  });
+});
+socket.on('result', r => {
+  stopClock();
+  $('theirRank').textContent = r.theirRank;
+  $('you').textContent = r.you;
+  $('them').textContent = r.them;
+  $('banner').textContent = r.choice === null
+    ? (r.youGuessed ? "⏰ Time's up! They take the point." : "⏰ They ran out of time. Point to you!")
+    : r.youGuessed
+    ? (r.correct ? '🎯 You found the truth!' : '🙈 Fooled! The truth stays secret.')
+    : (r.correct ? '😳 They saw right through you!' : '😎 Your bluff worked!');
+  show('banner');
+  $('guessTitle').textContent = r.choice === null ? 'Nobody picked:' : r.youGuessed ? 'You picked:' : 'They picked:';
+  options(r.options, null, r.choice);
+  show('chat');
+});
+socket.on('chat', m => {
+  const d = document.createElement('div');
+  d.className = 'msg' + (m.mine ? ' mine' : '');
+  d.textContent = m.text;
+  $('log').append(d);
+  $('log').scrollTop = $('log').scrollHeight;
+});
+function ended(text) { stopClock(); screen('wait'); $('waitText').textContent = text; }
+socket.on('waiting', () => screen('wait'));
+socket.on('left', () => ended('Your stranger left. Tap Back to play again.'));
+socket.on('reported', () => ended('Reported. Thanks for keeping it friendly.'));
+socket.on('disconnect', () => ended('Connection lost. Tap Back and try again.'));
+</script>
+</body>
+</html>

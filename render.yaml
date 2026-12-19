@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: truth-or-bluff
+    runtime: node
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: SECRET
+        generateValue: true
+      - key: TRUST_PROXY
+        value: "1"

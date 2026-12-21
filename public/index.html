@@ -15,14 +15,18 @@
   .hidden { display:none !important; }
   button { font:inherit; font-weight:700; border:0; border-radius:14px; padding:12px 16px; cursor:pointer; background:var(--pink); color:#fff; }
   button.alt { background:#e8e1f5; color:var(--ink); }
+  button.on { background:var(--ink); color:var(--yellow); }
+  button:disabled { cursor:default; }
   .wide { width:100%; margin-top:10px; }
+  fieldset { border:0; padding:0; margin:0; min-width:0; }
   input[type=text] { font:inherit; width:100%; padding:11px; border:2px solid #d9cfee; border-radius:12px; min-width:0; }
   .row { display:flex; gap:8px; align-items:center; margin-top:8px; }
   .row label { white-space:nowrap; font-size:.85rem; font-weight:700; }
   .option { display:block; width:100%; text-align:left; margin-top:10px; background:var(--yellow); color:var(--ink); overflow-wrap:anywhere; }
   .option.picked { outline:4px solid var(--pink); }
   #score { display:flex; justify-content:space-between; font-weight:700; }
-  #banner { text-align:center; font-weight:800; font-size:1.2rem; animation:pop .35s; }
+  #banner { text-align:center; font-weight:800; font-size:1.15rem; white-space:pre-line; animation:pop .35s; }
+  #theirs { text-align:center; font-weight:700; }
   @keyframes pop { from { transform:scale(.8); } }
   #log { height:180px; overflow-y:auto; }
   .msg { background:#e8e1f5; border-radius:12px; padding:6px 10px; margin:4px 0; width:fit-content; max-width:85%; overflow-wrap:anywhere; }
@@ -40,8 +44,10 @@
 
   <section id="home" class="card">
     <p><b>Meet a stranger. Fool a stranger.</b></p>
-    <p>Write 1 truth and 2 lies about yourself. Your stranger guesses the truth. Guess right, you score. Guess wrong, they score, and the truth stays secret.</p>
+    <p>You both write 1 truth and 2 lies at the same time, then you both guess at once. Spot their truth: +1. Fool them: +1. Wrong guesses never reveal the answer.</p>
+    <p>🔥 Feeling sure? Double down for ×2 points. But if you're wrong, they get ×2.</p>
     <p class="small" style="color:var(--ink)">18+ only. By tapping Play now you confirm you are 18 or older and agree to the <a href="/terms.html">Terms</a> and <a href="/privacy.html">Privacy Policy</a>. Don't share anything that identifies you.</p>
+    <p class="small" style="color:var(--ink)">Not many people online? You may be matched with a friendly practice bot until more players join.</p>
     <p><b class="rank"></b><br><span class="progress"></span></p>
     <button class="wide" id="play">Play now</button>
     <p class="small" style="color:var(--ink)"><span id="online">0</span> online</p>
@@ -54,16 +60,24 @@
     <div id="banner" class="card hidden" aria-live="polite"></div>
 
     <div id="clock" class="card hidden"><span id="secs" role="timer"></span><progress id="bar" aria-label="Time left"></progress></div>
+    <div id="theirs" class="card hidden" aria-live="polite"></div>
 
     <form id="write" class="card hidden">
-      <b>Your turn: 1 truth, 2 lies 🤫</b>
-      <p>Tick the one that's true. Your stranger won't see the tick.</p>
-      <div id="inputs"></div>
-      <button type="button" class="alt wide" id="idea">🎲 Give me an idea</button>
-      <button class="wide">Send to stranger</button>
+      <fieldset id="fs">
+        <b>Write 1 truth and 2 lies 🤫</b>
+        <p>Tick the one that's true. Your stranger is writing theirs right now.</p>
+        <div id="inputs"></div>
+        <button type="button" class="alt wide" id="idea">🎲 Give me an idea</button>
+        <button class="wide">Lock it in</button>
+      </fieldset>
     </form>
 
-    <div id="guess" class="card hidden"><b id="guessTitle"></b><div id="choices"></div></div>
+    <div id="guess" class="card hidden">
+      <b id="guessTitle"></b>
+      <div id="choices"></div>
+      <button type="button" class="alt wide hidden" id="dd">🔥 Double down: OFF</button>
+    </div>
+    <div id="mine" class="card hidden"><b id="mineTitle"></b><div id="mineList"></div></div>
     <div id="status" class="card hidden"></div>
 
     <div id="chat" class="card hidden">
@@ -79,19 +93,25 @@
 <script src="/socket.io/socket.io.js"></script>
 <script>
 const load = () => { try { return localStorage.getItem('tob') || ''; } catch { return ''; } };
-let token = load(), tick;
+let token = load(), tick, countdown, doubled = false, lastN = 0, timer;
 const socket = io({ auth: cb => cb({ token }) });
 const $ = id => document.getElementById(id);
 const show = (id, on = true) => $(id).classList.toggle('hidden', !on);
+const hide = (...ids) => ids.forEach(id => show(id, false));
 const screen = name => ['home', 'wait', 'game'].forEach(n => show(n, n === name));
 const ideas = ['The weirdest food I enjoy…', 'A talent nobody expects from me…', 'My most embarrassing school moment…', 'Something I have never done…', 'A silly fear I have…', 'The strangest job or chore I have done…'];
-let timer;
+const LABELS = { write: '✍️ Write', guess: '🕵️ Guess', next: '➡️ Next round' };
 
 for (let i = 0; i < 3; i++) {
   $('inputs').insertAdjacentHTML('beforeend',
     `<div class="row"><input type="text" maxlength="120" required placeholder="Statement ${i + 1}" aria-label="Statement ${i + 1}"><label><input type="radio" name="truth" value="${i}" required> True</label></div>`);
 }
 const fields = [...document.querySelectorAll('#inputs input[type=text]')];
+// Tell the other player how many boxes are filled (a count only, never the text).
+fields.forEach(f => f.addEventListener('input', () => {
+  const n = fields.filter(x => x.value.trim()).length;
+  if (n !== lastN) { lastN = n; socket.emit('progress', { n }); }
+}));
 
 function notice(text) {
   $('notice').textContent = text;
@@ -100,8 +120,9 @@ function notice(text) {
   timer = setTimeout(() => show('notice', false), 3500);
 }
 function status(text) { $('status').textContent = text; show('status'); }
-function options(list, onPick, marked) {
-  $('choices').replaceChildren(...list.map((text, i) => {
+function strip(text) { $('theirs').textContent = text; show('theirs'); }
+function render(id, list, onPick, marked) {
+  $(id).replaceChildren(...list.map((text, i) => {
     const b = document.createElement('button');
     b.className = 'option' + (marked === i ? ' picked' : '');
     b.textContent = text;              // textContent: never render user HTML
@@ -109,28 +130,32 @@ function options(list, onPick, marked) {
     if (onPick) b.onclick = () => onPick(i);
     return b;
   }));
-  show('guess');
 }
 function stopClock() { clearInterval(tick); show('clock', false); }
-function startClock(ms) {
+function startClock(kind, ms) {
   stopClock();
   const end = Date.now() + ms;
   const draw = () => {
     const left = Math.max(0, end - Date.now()), s = Math.ceil(left / 1000);
-    $('secs').textContent = `⏱️ ${s}s`;
+    $('secs').textContent = `${LABELS[kind] || '⏱️'} ${s}s`;
     $('bar').max = ms; $('bar').value = left;
-    $('clock').classList.toggle('low', s <= 10);
+    $('clock').classList.toggle('low', s <= 10 && kind !== 'next');
   };
   draw(); show('clock');
   tick = setInterval(draw, 200);
 }
+function updateDD() {
+  $('dd').textContent = doubled ? '🔥 Double down: ON (right +2, wrong gives them +2)' : '🔥 Double down: OFF';
+  $('dd').classList.toggle('on', doubled);
+}
 function find() { $('waitText').textContent = 'Looking for a stranger…'; screen('wait'); socket.emit('find'); }
-function home() { stopClock(); socket.emit('stop'); screen('home'); }
+function home() { stopClock(); clearInterval(countdown); socket.emit('stop'); screen('home'); }
 
 $('play').onclick = $('next').onclick = find;
 $('cancel').onclick = $('quit').onclick = home;
 $('report').onclick = () => confirm('Report this stranger and leave?') && socket.emit('report');
 $('idea').onclick = () => notice('Try: ' + ideas[Math.floor(Math.random() * ideas.length)]);
+$('dd').onclick = () => { doubled = !doubled; updateDD(); };
 $('write').onsubmit = e => {
   e.preventDefault();
   const truth = Number(new FormData($('write')).get('truth'));
@@ -144,59 +169,95 @@ $('chatForm').onsubmit = e => {
 
 socket.on('online', n => $('online').textContent = n);
 socket.on('notice', notice);
-socket.on('timer', startClock);
+socket.on('timer', ({ kind, ms }) => startClock(kind, ms));
 socket.on('stats', s => {
   token = s.token;
   try { localStorage.setItem('tob', token); } catch {}
   document.querySelectorAll('.rank').forEach(e => e.textContent = s.rank);
-  document.querySelector('.progress').textContent = `${s.wins} wins · best streak ${s.best}` + (s.next ? ` · ${s.next.need} more to ${s.next.name}` : '');
-  $('streak').textContent = s.streak > 1 ? `🔥 ${s.streak} streak` : '';
+  document.querySelector('.progress').textContent = `${s.wins} points · best spot streak ${s.best}` + (s.next ? ` · ${s.next.need} more to ${s.next.name}` : '');
+  $('streak').textContent = s.streak > 1 ? `🔥 ${s.streak} spots in a row` : '';
 });
 socket.on('matched', ({ theirRank }) => {
-  stopClock();
+  stopClock(); clearInterval(countdown);
   $('theirRank').textContent = theirRank;
   screen('game');
   $('you').textContent = $('them').textContent = 0;
   $('log').replaceChildren();
-  ['banner', 'chat', 'guess', 'status', 'write'].forEach(id => show(id, false));
+  hide('banner', 'chat', 'guess', 'mine', 'status', 'write', 'theirs');
 });
-socket.on('turn', ({ writer }) => {
-  $('write').reset();
-  show('write', writer);
-  if (!writer) status('Your stranger is cooking up 1 truth and 2 lies… 🍳');
-  else show('status', false);
-  // keep the last result visible until new options arrive
-  if (writer) show('guess', false);
+
+// New round: both players write at the same time.
+socket.on('round', () => {
+  clearInterval(countdown);
+  hide('banner', 'guess', 'mine', 'status');
+  $('fs').disabled = false;
+  $('write').reset(); lastN = 0;
+  show('write');
+  strip('✍️ Stranger is writing… ○○○');
 });
-socket.on('sent', list => {
-  show('write', false); show('banner', false);
-  $('guessTitle').textContent = 'You sent these:';
-  options(list);
-  status('Waiting for their guess… 👀');
+socket.on('theirProgress', ({ n, locked }) => {
+  strip(locked ? '🔒 Stranger is locked in' : `✍️ Stranger is writing… ${'●'.repeat(n)}${'○'.repeat(3 - n)}`);
 });
-socket.on('guess', list => {
-  show('status', false); show('banner', false);
-  $('guessTitle').textContent = 'Which one is the truth?';
-  options(list, choice => {
-    $('choices').querySelectorAll('button').forEach(b => b.disabled = true);
-    socket.emit('pick', { choice });
+socket.on('wrote', () => {
+  $('fs').disabled = true;
+  status('🔒 Locked in! Waiting for your stranger to finish…');
+});
+
+// Both have written: now both guess at the same time.
+socket.on('guess', ({ options }) => {
+  hide('write', 'theirs', 'status', 'banner', 'mine');
+  doubled = false; updateDD();
+  $('guessTitle').textContent = 'Which one is THEIR truth?';
+  render('choices', options, i => {
+    render('choices', options, null, i);
+    show('dd', false);
+    status('🔒 Locked in! Waiting for your stranger…');
+    socket.emit('pick', { choice: i, double: doubled });
   });
+  show('guess'); show('dd');
 });
-socket.on('result', r => {
+socket.on('theirLocked', () => strip('🔒 Stranger has locked in their guess'));
+
+socket.on('countdown', ({ ms }) => {
   stopClock();
+  hide('theirs', 'status', 'dd');
+  $('choices').querySelectorAll('button').forEach(b => b.disabled = true);
+  let n = 3;
+  $('banner').textContent = `Reveal in ${n}…`; show('banner');
+  clearInterval(countdown);
+  countdown = setInterval(() => {
+    n--;
+    if (n > 0) $('banner').textContent = `Reveal in ${n}…`; else clearInterval(countdown);
+  }, ms / 3);
+});
+
+socket.on('reveal', r => {
+  clearInterval(countdown);
   $('theirRank').textContent = r.theirRank;
   $('you').textContent = r.you;
   $('them').textContent = r.them;
-  $('banner').textContent = r.choice === null
-    ? (r.youGuessed ? "⏰ Time's up! They take the point." : "⏰ They ran out of time. Point to you!")
-    : r.youGuessed
-    ? (r.correct ? '🎯 You found the truth!' : '🙈 Fooled! The truth stays secret.')
-    : (r.correct ? '😳 They saw right through you!' : '😎 Your bluff worked!');
+  const a = r.youTimedOut ? '⏰ You ran out of time'
+    : r.youSpotted ? `🎯 You spotted their truth${r.youDoubled ? ' (double down ×2!)' : ''}`
+    : `🙈 They fooled you${r.youDoubled ? ' (your double down backfired)' : ''}`;
+  const b = r.theyTimedOut ? '⏰ They ran out of time'
+    : r.theySpotted ? '😳 They spotted yours'
+    : `😎 You fooled them${r.theyDoubled ? ' (they doubled down!)' : ''}`;
+  $('banner').textContent = `${a}\n${b}\n+${r.pointsYou} you · +${r.pointsThem} them`;
   show('banner');
-  $('guessTitle').textContent = r.choice === null ? 'Nobody picked:' : r.youGuessed ? 'You picked:' : 'They picked:';
-  options(r.options, null, r.choice);
-  show('chat');
+  $('guessTitle').textContent = r.youTimedOut ? 'Their statements (you did not pick):' : 'Their statements (you picked):';
+  render('choices', r.theirOptions, null, r.yourPick);
+  $('mineTitle').textContent = r.theyTimedOut ? 'Your statements (they did not pick):' : 'Your statements (they picked):';
+  render('mineList', r.yourOptions, null, r.theirPick);
+  show('guess'); show('mine'); show('chat');
+  hide('dd', 'status', 'theirs');
 });
+
+socket.on('skipped', ({ reason }) => {
+  stopClock(); clearInterval(countdown);
+  hide('write', 'guess', 'mine', 'status', 'theirs');
+  $('banner').textContent = reason; show('banner');
+});
+
 socket.on('chat', m => {
   const d = document.createElement('div');
   d.className = 'msg' + (m.mine ? ' mine' : '');
@@ -204,9 +265,10 @@ socket.on('chat', m => {
   $('log').append(d);
   $('log').scrollTop = $('log').scrollHeight;
 });
-function ended(text) { stopClock(); screen('wait'); $('waitText').textContent = text; }
+function ended(text) { stopClock(); clearInterval(countdown); screen('wait'); $('waitText').textContent = text; }
 socket.on('waiting', () => screen('wait'));
 socket.on('left', () => ended('Your stranger left. Tap Back to play again.'));
+socket.on('idle', () => ended('You both went quiet, so the game ended. Tap Back to play again.'));
 socket.on('reported', () => ended('Reported. Thanks for keeping it friendly.'));
 socket.on('disconnect', () => ended('Connection lost. Tap Back and try again.'));
 </script>

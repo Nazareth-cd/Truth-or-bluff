@@ -10,10 +10,16 @@ const io = new Server(server, { maxHttpBufferSize: 4096 });
 app.get('/health', (req, res) => res.send('ok'));
 app.use(express.static(path.join(__dirname, 'public')));
 
-const ROUND_MS = Number(process.env.ROUND_MS) || 30000;
+// Round timings (milliseconds). The env overrides are mainly for testing.
+const WRITE_MS = Number(process.env.WRITE_MS) || 45000;       // both players write at the same time
+const GUESS_MS = Number(process.env.GUESS_MS || process.env.ROUND_MS) || 30000;   // both guess at the same time
+const COUNTDOWN_MS = Number(process.env.COUNTDOWN_MS) || 2400; // 3-2-1 before the reveal
+const REVEAL_MS = Number(process.env.REVEAL_MS) || 9000;       // time to read the result before the next round
+const SKIP_MS = Number(process.env.SKIP_MS) || 2500;
+
 // Stats live in the player's browser, signed so they can't be edited. Set SECRET so ranks survive restarts.
 const SECRET = process.env.SECRET || crypto.randomBytes(32).toString('hex');
-const RANKS = [[0, '🐣 Rookie'], [5, '🔍 Detective'], [15, '🎭 Trickster'], [30, '🧠 Mastermind'], [60, '👑 Legend']];
+const RANKS = [[0, '🐣 Rookie'], [10, '🔍 Detective'], [30, '🎭 Trickster'], [60, '🧠 Mastermind'], [120, '👑 Legend']];
 const sign = body => crypto.createHmac('sha256', SECRET).update(body).digest('base64url');
 const pack = stats => { const body = Buffer.from(JSON.stringify(stats)).toString('base64url'); return `${body}.${sign(body)}`; };
 function unpack(token) {
@@ -39,44 +45,127 @@ const ipOf = s => (process.env.TRUST_PROXY ? String(s.handshake.headers['x-forwa
 const banned = ip => (reports.get(ip)?.until || 0) > Date.now();
 
 function send(room, socket, event, data) { room.players.find(p => p !== socket)?.emit(event, data); }
+const both = (room, event, data) => room.players.forEach(p => p.emit(event, data));
+function after(room, ms, fn) {
+  const t = setTimeout(() => { room.timers.delete(t); fn(); }, ms);
+  room.timers.add(t);
+}
+function clearRoom(room) { room.timers.forEach(clearTimeout); room.timers.clear(); }
 
 function leave(socket) {
   clearTimeout(socket.data.botTimer);
   if (waiting === socket) waiting = null;
   const room = socket.data.room;
   if (!room) return;
-  clearTimeout(room.timer);
+  clearRoom(room);
   send(room, socket, 'left');
   room.players.forEach(p => { p.data.room = null; });
 }
 
-function startTurn(room) {
-  room.options = null;
-  room.truth = null;
-  room.players.forEach((p, i) => p.emit('turn', { writer: i === room.writer }));
+function endIdle(room) {
+  clearRoom(room);
+  both(room, 'idle');
+  room.players.forEach(p => { p.data.room = null; if (p.isBot) p.emit('left'); });
 }
 
-// choice is null when the guesser runs out of time.
-function resolve(room, choice) {
-  clearTimeout(room.timer);
-  const guesser = 1 - room.writer;
-  const correct = choice !== null && choice === room.truth;
-  const winner = correct ? guesser : room.writer;
-  room.scores[winner]++;
+// ---------- A round: both write, both guess, then a shared reveal ----------
+function startRound(room) {
+  clearRoom(room);
+  room.round++;
+  room.phase = 'write';
+  room.sets = [null, null];      // each: { options: [3 shuffled statements], truth: index }, never sent as-is
+  room.picks = [null, null];     // each: { choice, double }
+  both(room, 'round', { n: room.round });
+  both(room, 'timer', { kind: 'write', ms: WRITE_MS });
+  after(room, WRITE_MS, () => {
+    if (room.phase !== 'write') return;
+    room.phase = 'skipped';
+    if (++room.skips >= 3) return endIdle(room);
+    both(room, 'skipped', { reason: 'Someone ran out of time writing, so this round was skipped.' });
+    after(room, SKIP_MS, () => startRound(room));
+  });
+}
+
+function submitOptions(room, socket, options, truth) {
+  if (!room) return null;
+  const i = room.players.indexOf(socket);
+  if (i < 0 || room.phase !== 'write' || room.sets[i]) return null;
+  if (!Array.isArray(options) || options.length !== 3 || ![0, 1, 2].includes(truth)) return null;
+  const list = options.map(o => clean(o, 120));
+  if (list.some(o => !o)) return 'Fill in all three.';
+  if (new Set(list.map(o => o.toLowerCase())).size < 3) return 'Make all three different.';
+  if (list.some(hasContact)) return 'No phone numbers, links or handles.';
+  const order = [0, 1, 2].sort(() => Math.random() - 0.5);
+  room.sets[i] = { options: order.map(k => list[k]), truth: order.indexOf(truth) };   // truth stays on the server
+  socket.emit('wrote');
+  room.players[1 - i].emit('theirProgress', { n: 3, locked: true });
+  if (room.sets[0] && room.sets[1]) startGuess(room);
+  return null;
+}
+
+function startGuess(room) {
+  clearRoom(room);
+  room.phase = 'guess';
+  room.players.forEach((p, i) => p.emit('guess', { options: room.sets[1 - i].options }));
+  both(room, 'timer', { kind: 'guess', ms: GUESS_MS });
+  after(room, GUESS_MS, () => reveal(room));
+}
+
+function submitPick(room, socket, choice, double) {
+  if (!room) return;
+  const i = room.players.indexOf(socket);
+  if (i < 0 || room.phase !== 'guess' || room.picks[i] || ![0, 1, 2].includes(choice)) return;
+  room.picks[i] = { choice, double: !!double };
+  room.players[1 - i].emit('theirLocked');
+  if (room.picks[0] && room.picks[1]) reveal(room);
+}
+
+function reveal(room) {
+  if (room.phase !== 'guess') return;
+  room.phase = 'countdown';
+  clearRoom(room);
+  both(room, 'countdown', { ms: COUNTDOWN_MS });
+  after(room, COUNTDOWN_MS, () => finishRound(room));
+}
+
+// Points: spot their truth = +1 (+2 if you doubled down). If you fail to spot it, THEY earn +1 for fooling you
+// (+2 if you had doubled down). Streak = rounds in a row where you spotted the truth. The truth is never revealed.
+function finishRound(room) {
+  if (!room.picks[0] && !room.picks[1]) {
+    room.phase = 'skipped';
+    if (++room.skips >= 3) return endIdle(room);
+    both(room, 'skipped', { reason: 'Nobody guessed in time, so this round was skipped.' });
+    return after(room, SKIP_MS, () => startRound(room));
+  }
+  room.skips = 0;
   room.chat = true;
+  room.phase = 'reveal';
+  const spotted = [0, 1].map(i => !!room.picks[i] && room.picks[i].choice === room.sets[1 - i].truth);
+  const pts = [0, 0];
+  [0, 1].forEach(i => {
+    const bonus = room.picks[i]?.double ? 2 : 1;
+    if (spotted[i]) pts[i] += bonus; else pts[1 - i] += bonus;
+  });
   room.players.forEach((p, i) => {
     const s = p.data.stats;
-    if (i === winner) { s.wins++; s.streak++; s.best = Math.max(s.best, s.streak); }
-    else s.streak = 0;
+    s.wins += pts[i];
+    if (spotted[i]) { s.streak++; s.best = Math.max(s.best, s.streak); } else s.streak = 0;
+    room.scores[i] += pts[i];
     sendStats(p);
   });
-  room.players.forEach((p, i) => p.emit('result', {
-    correct, choice, options: room.options, youGuessed: i === guesser,
-    you: room.scores[i], them: room.scores[1 - i],
-    theirRank: rankOf(room.players[1 - i]),
-  }));
-  room.writer = guesser;               // swap turns
-  startTurn(room);
+  room.players.forEach((p, i) => {
+    const j = 1 - i, mine = room.picks[i], theirs = room.picks[j];
+    p.emit('reveal', {
+      youSpotted: spotted[i], youTimedOut: !mine, youDoubled: !!mine?.double, yourPick: mine ? mine.choice : null,
+      theirOptions: room.sets[j].options,
+      theySpotted: spotted[j], theyTimedOut: !theirs, theyDoubled: !!theirs?.double, theirPick: theirs ? theirs.choice : null,
+      yourOptions: room.sets[i].options,
+      pointsYou: pts[i], pointsThem: pts[j], you: room.scores[i], them: room.scores[j],
+      theirRank: rankOf(room.players[j]),
+    });
+  });
+  both(room, 'timer', { kind: 'next', ms: REVEAL_MS });
+  after(room, REVEAL_MS, () => startRound(room));
 }
 
 // ---------- Practice bots ----------
@@ -119,22 +208,27 @@ const TRIPLES = [
   ['I once travelled two days by road for a wedding', 'I have a pen pal in another country', 'I have never been caught in the rain'],
   ['I ruined my own surprise party by guessing it', 'I own two left shoes from different pairs', 'I can bake a cake without a recipe'],
 ];
+// Chosen by (bot spotted yours?, you spotted theirs?)
 const REACT = {
-  botRight: ['too easy 😎', 'i knew it', 'lucky guess honestly'],
-  botWrong: ['noooo how', 'ahh you got me', 'ok that was good'],
-  humanRight: ['wow you are good', 'ok how did you know 😳'],
-  humanWrong: ['hehe fooled you', 'you really believed that one? 😂'],
+  'true,false': ['too easy 😎', 'i knew it', 'lucky guess honestly'],
+  'false,true': ['wow you are good', 'ok how did you know 😳', 'noooo how'],
+  'true,true': ['we both got it 😂', 'great minds 😏'],
+  'false,false': ['we both got fooled 😂', 'ok that was good', 'nobody wins that one'],
 };
 const REPLIES = ['haha yeah', 'fair 😂', 'lol', 'ready for the next one?', 'this game is addictive', 'okay okay 😅'];
 
 function makeBot() {
-  const wins = Math.floor(Math.random() ** 2 * 40);
-  const unused = TRIPLES.map((_, i) => i).sort(() => Math.random() - 0.5);
+  const wins = Math.floor(Math.random() ** 2 * 80);
+  let unused = [];
+  const nextTriple = () => {
+    if (!unused.length) unused = TRIPLES.map((_, i) => i).sort(() => Math.random() - 0.5);
+    return TRIPLES[unused.pop()];
+  };
   const timers = new Set();
   let lastSay = 0;
   const bot = {
     isBot: true, connected: true,
-    data: { stats: { wins, streak: 0, best: Math.floor(wins / 3) }, room: null },
+    data: { stats: { wins, streak: 0, best: Math.floor(wins / 4) }, room: null },
     emit(event, data) { react(event, data); },
   };
   const later = (fn, min, max) => {
@@ -149,24 +243,25 @@ function makeBot() {
   function react(event, data) {
     const room = bot.data.room;
     if (event === 'left') { timers.forEach(clearTimeout); timers.clear(); return; }
-    if (event === 'turn' && data.writer) {
-      later(() => {
-        if (bot.data.room !== room) return;
-        const t = TRIPLES[unused.length ? unused.pop() : 0];
-        submitOptions(room, bot, t, Math.floor(Math.random() * 3));
-      }, 6000, 14000);
+    if (event === 'round') {
+      // Write like a person: show progress, then lock in.
+      const t1 = 3000 + Math.random() * 3000, t2 = t1 + 3000 + Math.random() * 2000, t3 = t2 + 2500 + Math.random() * 3500;
+      const live = () => bot.data.room === room && room.phase === 'write';
+      later(() => live() && send(room, bot, 'theirProgress', { n: 1, locked: false }), t1, t1);
+      later(() => live() && send(room, bot, 'theirProgress', { n: 2, locked: false }), t2, t2);
+      later(() => { if (live()) submitOptions(room, bot, nextTriple(), Math.floor(Math.random() * 3)); }, t3, t3);
     }
     if (event === 'guess') {
-      const lo = Math.min(5000, ROUND_MS * 0.3), hi = Math.max(lo + 500, Math.min(20000, ROUND_MS * 0.7));
+      const lo = Math.min(5000, GUESS_MS * 0.3), hi = Math.max(lo + 500, Math.min(20000, GUESS_MS * 0.7));
       later(() => {
-        if (bot.data.room !== room || !room.options) return;
-        const t = room.truth;
-        submitPick(room, bot, Math.random() < BOT_ACCURACY ? t : pick([0, 1, 2].filter(i => i !== t)));
+        if (bot.data.room !== room || room.phase !== 'guess') return;
+        const truth = room.sets[1 - room.players.indexOf(bot)].truth;
+        const choice = Math.random() < BOT_ACCURACY ? truth : pick([0, 1, 2].filter(i => i !== truth));
+        submitPick(room, bot, choice, Math.random() < 0.15);
       }, lo, hi);
     }
-    if (event === 'result' && Math.random() < 0.55) {
-      const text = data.choice === null ? 'too slow 😂'
-        : pick(data.youGuessed ? (data.correct ? REACT.botRight : REACT.botWrong) : (data.correct ? REACT.humanRight : REACT.humanWrong));
+    if (event === 'reveal' && Math.random() < 0.55) {
+      const text = pick(REACT[`${data.youSpotted},${data.theySpotted}`]);
       later(() => say(room, text), 1500, 4000);
     }
     if (event === 'chat' && Math.random() < 0.5 && Date.now() - lastSay > 8000) later(() => say(room, pick(REPLIES)), 1500, 4000);
@@ -174,36 +269,17 @@ function makeBot() {
   return bot;
 }
 
-function submitOptions(room, socket, options, truth) {
-  if (!room || room.players[room.writer] !== socket || room.options) return null;
-  if (!Array.isArray(options) || options.length !== 3 || ![0, 1, 2].includes(truth)) return null;
-  const list = options.map(o => clean(o, 120));
-  if (list.some(o => !o)) return 'Fill in all three.';
-  if (new Set(list.map(o => o.toLowerCase())).size < 3) return 'Make all three different.';
-  if (list.some(hasContact)) return 'No phone numbers, links or handles.';
-  const order = [0, 1, 2].sort(() => Math.random() - 0.5);
-  room.options = order.map(i => list[i]);
-  room.truth = order.indexOf(truth);   // stays on the server, never sent
-  socket.emit('sent', room.options);
-  send(room, socket, 'guess', room.options);
-  room.players.forEach(p => p.emit('timer', ROUND_MS));
-  room.timer = setTimeout(() => resolve(room, null), ROUND_MS);
-  return null;
-}
-
-function submitPick(room, socket, choice) {
-  if (!room || !room.options || room.players[room.writer] === socket || ![0, 1, 2].includes(choice)) return;
-  resolve(room, choice);
-}
-
 function startRoom(a, b) {
-  const room = { players: [a, b], writer: Math.random() < 0.5 ? 0 : 1, scores: [0, 0], chat: false };
+  const room = {
+    players: [a, b], scores: [0, 0], round: 0, phase: 'idle', sets: [null, null], picks: [null, null],
+    skips: 0, chat: false, timers: new Set(),
+  };
   console.log(a.isBot || b.isBot ? 'match: human vs bot' : 'match: human vs human');
   room.players.forEach((p, i) => {
     p.data.room = room;
     p.emit('matched', { theirRank: rankOf(room.players[1 - i]) });
   });
-  startTurn(room);
+  startRound(room);
 }
 
 function match(socket) {
@@ -234,8 +310,8 @@ io.on('connection', socket => {
     hits.push(now);
     return hits.length > 12;
   };
-  const on = (event, fn) => socket.on(event, data => {
-    if (tooFast()) return socket.emit('notice', 'Slow down a little.');
+  const on = (event, fn, free) => socket.on(event, data => {
+    if (!free && tooFast()) return socket.emit('notice', 'Slow down a little.');
     fn(data || {});
   });
   io.emit('online', io.engine.clientsCount);
@@ -246,15 +322,21 @@ io.on('connection', socket => {
     match(socket);
   });
 
-  // Writer submits 3 statements and says which is true.
+  // Each player submits 3 statements and says which is true, while the other does the same.
   on('options', ({ options, truth }) => {
     const error = submitOptions(socket.data.room, socket, options, truth);
     if (error) socket.emit('notice', error);
   });
 
-  on('pick', ({ choice }) => {
-    submitPick(socket.data.room, socket, choice);
-  });
+  // Only a count (0 to 3) of filled boxes is shared, never the text.
+  on('progress', ({ n }) => {
+    const room = socket.data.room;
+    const i = room ? room.players.indexOf(socket) : -1;
+    if (i < 0 || room.phase !== 'write' || room.sets[i] || ![0, 1, 2, 3].includes(n)) return;
+    room.players[1 - i].emit('theirProgress', { n, locked: false });
+  }, true);
+
+  on('pick', ({ choice, double }) => submitPick(socket.data.room, socket, choice, double));
 
   on('chat', ({ text }) => {
     const room = socket.data.room;

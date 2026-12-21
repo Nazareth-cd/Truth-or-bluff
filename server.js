@@ -41,6 +41,7 @@ const banned = ip => (reports.get(ip)?.until || 0) > Date.now();
 function send(room, socket, event, data) { room.players.find(p => p !== socket)?.emit(event, data); }
 
 function leave(socket) {
+  clearTimeout(socket.data.botTimer);
   if (waiting === socket) waiting = null;
   const room = socket.data.room;
   if (!room) return;
@@ -72,24 +73,155 @@ function resolve(room, choice) {
   room.players.forEach((p, i) => p.emit('result', {
     correct, choice, options: room.options, youGuessed: i === guesser,
     you: room.scores[i], them: room.scores[1 - i],
-    theirRank: profile(room.players[1 - i].data.stats).rank,
+    theirRank: rankOf(room.players[1 - i]),
   }));
   room.writer = guesser;               // swap turns
   startTurn(room);
 }
 
-function match(socket) {
-  if (!waiting || !waiting.connected || waiting === socket) {
-    waiting = socket;
-    return socket.emit('waiting');
+// ---------- Practice bots ----------
+// Real strangers always come first. A lone player only gets a bot after a short wait, and the wait grows
+// as more people are online. Bots stop completely once BOT_MAX_ONLINE real players are connected.
+// BOTS=0 turns them off. BOT_LABEL=1 shows "bot" next to their rank. BOT_SPEED is for testing only.
+const BOTS_ON = process.env.BOTS !== '0';
+const BOT_MAX_ONLINE = Number(process.env.BOT_MAX_ONLINE) || 40;
+const BOT_LABEL = process.env.BOT_LABEL === '1';
+const BOT_ACCURACY = 0.4;                       // chance a bot spots the truth (random guessing is 0.33)
+const SPEED = Number(process.env.BOT_SPEED) || 1;
+const botsWanted = () => BOTS_ON && io.engine.clientsCount < BOT_MAX_ONLINE;
+const botWait = () => SPEED * Math.min(12000, 3000 + 1000 * Math.max(0, io.engine.clientsCount - 1));
+const rankOf = p => profile(p.data.stats).rank + (p.isBot && BOT_LABEL ? ' 🤖 bot' : '');
+const pick = list => list[Math.floor(Math.random() * list.length)];
+
+const TRIPLES = [
+  ['I got stuck in a lift for over an hour once', 'I have never eaten pizza', 'I have been to three different countries'],
+  ['I can wiggle my ears', 'I once won a spelling bee', 'I broke my arm falling off a swing'],
+  ['I sleep with a light on', 'I have a pet parrot that talks', 'I once ran a full marathon'],
+  ['I can juggle three oranges', 'I am scared of balloons', 'I have never watched a Disney movie'],
+  ['I once ate a whole watermelon by myself', 'I met a famous musician in a shop once', 'I can solve a Rubik\'s cube'],
+  ['I cried at the last movie I watched', 'I can cook jollof rice better than my mum', 'I have never been stung by a bee'],
+  ['I fell asleep during an exam once', 'I know how to ride a unicycle', 'I have a scar shaped like a star'],
+  ['I have gone swimming in the sea at night', 'I once got lost in a market for hours', 'I can speak a little Japanese'],
+  ['My first phone was a Nokia brick', 'I have read every Harry Potter book twice', 'I have never missed a day of school'],
+  ['I once forgot my own birthday', 'I can play the piano by ear', 'I have climbed a mountain at sunrise'],
+  ['I collect old coins', 'I am afraid of ducks', 'I once caught a fish with my bare hands'],
+  ['I laughed so hard once that I fell off a chair', 'I have never had a cavity', 'I can draw a perfect circle freehand'],
+  ['I hated a haircut so much I wore a cap for a month', 'I have a black belt in karate', 'I have never been on a bus'],
+  ['I like pineapple on pizza', 'I once sang in front of a huge crowd', 'I can touch my nose with my tongue'],
+  ['I ate pepper soup so hot I sweated for an hour', 'I have never been sick on a trip', 'I have fed a monkey by hand'],
+  ['I talk to myself while cooking', 'I once saw a shooting star and made a wish', 'I am oddly afraid of escalators'],
+  ['I stayed up all night to watch a football match', 'I have never lost a bet', 'I once rode a horse on a beach'],
+  ['I can say the alphabet backwards', 'I have been on TV once', 'I broke my phone screen three times in one month'],
+  ['Something I ordered online arrived broken twice in a row', 'I have never taken a selfie', 'I planted a tree that is still alive'],
+  ['I got locked out of my house in my pyjamas', 'I have a favourite spoon', 'I can hold my breath for two minutes'],
+  ['I once walked into a glass door', 'I have never eaten rice', 'I can name every planet in order'],
+  ['I won a trophy for dancing', 'I found money on the road once and gave it back', 'I hate the smell of fresh paint'],
+  ['I once travelled two days by road for a wedding', 'I have a pen pal in another country', 'I have never been caught in the rain'],
+  ['I ruined my own surprise party by guessing it', 'I own two left shoes from different pairs', 'I can bake a cake without a recipe'],
+];
+const REACT = {
+  botRight: ['too easy 😎', 'i knew it', 'lucky guess honestly'],
+  botWrong: ['noooo how', 'ahh you got me', 'ok that was good'],
+  humanRight: ['wow you are good', 'ok how did you know 😳'],
+  humanWrong: ['hehe fooled you', 'you really believed that one? 😂'],
+};
+const REPLIES = ['haha yeah', 'fair 😂', 'lol', 'ready for the next one?', 'this game is addictive', 'okay okay 😅'];
+
+function makeBot() {
+  const wins = Math.floor(Math.random() ** 2 * 40);
+  const unused = TRIPLES.map((_, i) => i).sort(() => Math.random() - 0.5);
+  const timers = new Set();
+  let lastSay = 0;
+  const bot = {
+    isBot: true, connected: true,
+    data: { stats: { wins, streak: 0, best: Math.floor(wins / 3) }, room: null },
+    emit(event, data) { react(event, data); },
+  };
+  const later = (fn, min, max) => {
+    const t = setTimeout(() => { timers.delete(t); fn(); }, SPEED * (min + Math.random() * (max - min)));
+    timers.add(t);
+  };
+  const say = (room, text) => {
+    if (bot.data.room !== room || !room.chat) return;
+    lastSay = Date.now();
+    send(room, bot, 'chat', { mine: false, text });
+  };
+  function react(event, data) {
+    const room = bot.data.room;
+    if (event === 'left') { timers.forEach(clearTimeout); timers.clear(); return; }
+    if (event === 'turn' && data.writer) {
+      later(() => {
+        if (bot.data.room !== room) return;
+        const t = TRIPLES[unused.length ? unused.pop() : 0];
+        submitOptions(room, bot, t, Math.floor(Math.random() * 3));
+      }, 6000, 14000);
+    }
+    if (event === 'guess') {
+      const lo = Math.min(5000, ROUND_MS * 0.3), hi = Math.max(lo + 500, Math.min(20000, ROUND_MS * 0.7));
+      later(() => {
+        if (bot.data.room !== room || !room.options) return;
+        const t = room.truth;
+        submitPick(room, bot, Math.random() < BOT_ACCURACY ? t : pick([0, 1, 2].filter(i => i !== t)));
+      }, lo, hi);
+    }
+    if (event === 'result' && Math.random() < 0.55) {
+      const text = data.choice === null ? 'too slow 😂'
+        : pick(data.youGuessed ? (data.correct ? REACT.botRight : REACT.botWrong) : (data.correct ? REACT.humanRight : REACT.humanWrong));
+      later(() => say(room, text), 1500, 4000);
+    }
+    if (event === 'chat' && Math.random() < 0.5 && Date.now() - lastSay > 8000) later(() => say(room, pick(REPLIES)), 1500, 4000);
   }
-  const room = { players: [waiting, socket], writer: Math.random() < 0.5 ? 0 : 1, scores: [0, 0], chat: false };
-  waiting = null;
+  return bot;
+}
+
+function submitOptions(room, socket, options, truth) {
+  if (!room || room.players[room.writer] !== socket || room.options) return null;
+  if (!Array.isArray(options) || options.length !== 3 || ![0, 1, 2].includes(truth)) return null;
+  const list = options.map(o => clean(o, 120));
+  if (list.some(o => !o)) return 'Fill in all three.';
+  if (new Set(list.map(o => o.toLowerCase())).size < 3) return 'Make all three different.';
+  if (list.some(hasContact)) return 'No phone numbers, links or handles.';
+  const order = [0, 1, 2].sort(() => Math.random() - 0.5);
+  room.options = order.map(i => list[i]);
+  room.truth = order.indexOf(truth);   // stays on the server, never sent
+  socket.emit('sent', room.options);
+  send(room, socket, 'guess', room.options);
+  room.players.forEach(p => p.emit('timer', ROUND_MS));
+  room.timer = setTimeout(() => resolve(room, null), ROUND_MS);
+  return null;
+}
+
+function submitPick(room, socket, choice) {
+  if (!room || !room.options || room.players[room.writer] === socket || ![0, 1, 2].includes(choice)) return;
+  resolve(room, choice);
+}
+
+function startRoom(a, b) {
+  const room = { players: [a, b], writer: Math.random() < 0.5 ? 0 : 1, scores: [0, 0], chat: false };
+  console.log(a.isBot || b.isBot ? 'match: human vs bot' : 'match: human vs human');
   room.players.forEach((p, i) => {
     p.data.room = room;
-    p.emit('matched', { theirRank: profile(room.players[1 - i].data.stats).rank });
+    p.emit('matched', { theirRank: rankOf(room.players[1 - i]) });
   });
   startTurn(room);
+}
+
+function match(socket) {
+  if (waiting && waiting !== socket && waiting.connected) {
+    const other = waiting;
+    waiting = null;
+    clearTimeout(other.data.botTimer);
+    return startRoom(other, socket);
+  }
+  waiting = socket;
+  socket.emit('waiting');
+  if (botsWanted()) {
+    socket.data.botTimer = setTimeout(() => {
+      if (waiting !== socket || !socket.connected) return;
+      waiting = null;
+      startRoom(socket, makeBot());
+    }, botWait());
+  }
 }
 
 io.on('connection', socket => {
@@ -116,26 +248,12 @@ io.on('connection', socket => {
 
   // Writer submits 3 statements and says which is true.
   on('options', ({ options, truth }) => {
-    const room = socket.data.room;
-    if (!room || room.players[room.writer] !== socket || room.options) return;
-    if (!Array.isArray(options) || options.length !== 3 || ![0, 1, 2].includes(truth)) return;
-    const list = options.map(o => clean(o, 120));
-    if (list.some(o => !o)) return socket.emit('notice', 'Fill in all three.');
-    if (new Set(list.map(o => o.toLowerCase())).size < 3) return socket.emit('notice', 'Make all three different.');
-    if (list.some(hasContact)) return socket.emit('notice', 'No phone numbers, links or handles.');
-    const order = [0, 1, 2].sort(() => Math.random() - 0.5);
-    room.options = order.map(i => list[i]);
-    room.truth = order.indexOf(truth);   // stays on the server, never sent
-    socket.emit('sent', room.options);
-    send(room, socket, 'guess', room.options);
-    room.players.forEach(p => p.emit('timer', ROUND_MS));
-    room.timer = setTimeout(() => resolve(room, null), ROUND_MS);
+    const error = submitOptions(socket.data.room, socket, options, truth);
+    if (error) socket.emit('notice', error);
   });
 
   on('pick', ({ choice }) => {
-    const room = socket.data.room;
-    if (!room || !room.options || room.players[room.writer] === socket || ![0, 1, 2].includes(choice)) return;
-    resolve(room, choice);
+    submitPick(socket.data.room, socket, choice);
   });
 
   on('chat', ({ text }) => {
@@ -152,10 +270,12 @@ io.on('connection', socket => {
     const room = socket.data.room;
     if (!room) return;
     const other = room.players.find(p => p !== socket);
-    const ip = ipOf(other);
-    const r = reports.get(ip) || { count: 0, until: 0 };
-    if (++r.count >= 3) { r.count = 0; r.until = Date.now() + 60 * 60 * 1000; }
-    reports.set(ip, r);
+    if (!other.isBot) {
+      const ip = ipOf(other);
+      const r = reports.get(ip) || { count: 0, until: 0 };
+      if (++r.count >= 3) { r.count = 0; r.until = Date.now() + 60 * 60 * 1000; }
+      reports.set(ip, r);
+    }
     leave(socket);
     socket.emit('reported');
   });
